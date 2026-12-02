@@ -24,6 +24,7 @@ from omnigent.runner.session_init_protocol import (
     RunnerSessionInitSnapshot,
     parse_runner_session_init_envelope,
 )
+from omnigent.util import http_retry
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +46,7 @@ def retry_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     # assertion (no recovery) rather than erroring in setup when run against a
     # tree that predates the retry hook.
     monkeypatch.setattr(_orchestration, "_launch_config_retry_sleep", _fake_sleep, raising=False)
+    monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: low)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8123")
     return slept
 
@@ -52,8 +54,16 @@ def retry_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 class _Resp:
     """Minimal stand-in for an httpx response carrying a fixed status + payload."""
 
-    def __init__(self, status_code: int, payload: Any, *, json_raises: bool = False) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        payload: Any,
+        *,
+        json_raises: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
+        self.headers = httpx.Headers(headers)
         self._payload = payload
         self._json_raises = json_raises
 
@@ -275,6 +285,7 @@ async def test_happy_path_parses_full_config(
             "omnigent.fork.source_external_session_id": "thread_src",
             "omnigent.fork.carry_history": "1",
             "omnigent.codex_native.bypass_sandbox": "1",
+            "omnigent.codex_native.collaboration_mode": "plan",
         },
     }
     client = _Client(_Resp(200, snapshot))
@@ -294,6 +305,7 @@ async def test_happy_path_parses_full_config(
     assert cfg.fork_source_external_id == "thread_src"
     assert cfg.fork_carry_history is True, "carry_history label '1' should parse to True."
     assert cfg.bypass_sandbox is True, "bypass_sandbox label '1' should parse to True."
+    assert cfg.plan_mode is True, "collaboration_mode label 'plan' should parse to True."
     assert cfg.auto_harness is True
     assert cfg.routing_enabled is True
     assert cfg.turn_routing is True
@@ -320,6 +332,7 @@ async def test_complete_envelope_avoids_timed_out_metadata_read(
     assert cfg.external_session_id is None
     assert cfg.terminal_launch_args is None
     assert cfg.bypass_sandbox is False
+    assert cfg.plan_mode is False
     assert client.urls == []
     assert retry_sleeps == []
 
@@ -457,22 +470,27 @@ async def test_persistent_transient_failure_raises_after_attempt_cap(
 
 
 @pytest.mark.asyncio
-async def test_retryable_status_recovers_on_retry(retry_sleeps: list[float]) -> None:
-    """A retryable upstream status (503) is retried, and a follow-up 200 succeeds."""
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+async def test_retryable_status_recovers_on_retry(retry_sleeps: list[float], status: int) -> None:
+    """A transient snapshot rejection recovers before any terminal is launched."""
     snapshot = {"workspace": "/tmp/repo"}
-    client = _SequenceClient([_Resp(503, None), _Resp(200, snapshot)])
+    client = _SequenceClient([_Resp(status, None), _Resp(200, snapshot)])
     cfg = await _codex_native_launch_config(session_id="conv_1", server_client=client)
     assert cfg.workspace.name == "repo"
-    assert client.calls == 2, "A 503 should be retried, not surfaced immediately."
+    assert client.calls == 2
+    assert retry_sleeps == [0.5]
 
 
 @pytest.mark.asyncio
-async def test_non_retryable_status_fails_without_retry(retry_sleeps: list[float]) -> None:
-    """A non-retryable status (404) fails on the first attempt without consuming retries."""
-    client = _SequenceClient([_Resp(404, None)])
-    with pytest.raises(RuntimeError, match="returned 404"):
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_non_retryable_status_fails_without_retry(
+    retry_sleeps: list[float], status: int
+) -> None:
+    """Permanent request rejections fail without consuming retries."""
+    client = _SequenceClient([_Resp(status, None)])
+    with pytest.raises(RuntimeError, match=f"returned {status}"):
         await _codex_native_launch_config(session_id="conv_1", server_client=client)
-    assert client.calls == 1, "A 404 is a hard error, not a transient blip."
+    assert client.calls == 1
     assert retry_sleeps == [], "No backoff on a non-retryable status."
 
 
@@ -494,11 +512,12 @@ async def test_non_transient_transport_error_fails_without_retry(
     [
         pytest.param([httpx.ReadTimeout("slow")] * 3, id="persistent-read-timeout"),
         pytest.param([_Resp(503, None)] * 3, id="persistent-503"),
-        pytest.param([_Resp(500, None)], id="internal-500"),
+        pytest.param([_Resp(500, None)] * 3, id="persistent-500"),
     ],
 )
 async def test_server_side_launch_config_failure_is_server_blocking(
     actions: list[Any],
+    retry_sleeps: list[float],
 ) -> None:
     """A server that never serves the launch config is a blocking platform fault.
 
@@ -522,6 +541,8 @@ async def test_server_side_launch_config_failure_is_server_blocking(
     assert attrs["error_category"] == "server"
     assert attrs["error_impact"] == "blocking"
     assert attrs["error_phase"] == "harness_setup"
+    assert client.calls == 3
+    assert retry_sleeps == [0.5, 1.0]
 
 
 @pytest.mark.asyncio
@@ -531,3 +552,67 @@ async def test_client_side_launch_config_failure_stays_unattributed() -> None:
     with pytest.raises(RuntimeError) as info:
         await _codex_native_launch_config(session_id="conv_1", server_client=client)
     assert not isinstance(info.value, OmnigentError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500])
+@pytest.mark.parametrize(
+    "reader",
+    [
+        pytest.param(_orchestration._codex_native_launch_config, id="codex"),
+        pytest.param(_orchestration._pi_native_launch_config, id="pi"),
+        pytest.param(_orchestration._kiro_native_launch_config, id="kiro"),
+        pytest.param(_orchestration._opencode_native_launch_config, id="opencode"),
+    ],
+)
+async def test_rate_limit_honors_retry_after(
+    retry_sleeps: list[float], reader: Callable[..., Awaitable[Any]], status: int
+) -> None:
+    client = _SequenceClient(
+        [
+            _Resp(status, None, headers={"Retry-After": "3"}),
+            _Resp(200, {"workspace": "/tmp/repo"}),
+        ]
+    )
+
+    cfg = await reader(session_id="conv_1", server_client=client)
+
+    assert cfg.workspace.name == "repo"
+    assert client.calls == 2
+    assert retry_sleeps == [3.0]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_is_not_reused_after_transport_failure(
+    retry_sleeps: list[float],
+) -> None:
+    client = _SequenceClient(
+        [
+            _Resp(429, None, headers={"Retry-After": "3"}),
+            httpx.ReadTimeout("slow"),
+            _Resp(200, {"workspace": "/tmp/repo"}),
+        ]
+    )
+
+    cfg = await _codex_native_launch_config(session_id="conv_1", server_client=client)
+
+    assert cfg.workspace.name == "repo"
+    assert client.calls == 3
+    assert retry_sleeps == [3.0, 1.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry_after", "attempts", "delays"),
+    [("3", 3, [3.0, 3.0]), ("3600", 1, [])],
+)
+async def test_persistent_rate_limit_stops_within_budget(
+    retry_sleeps: list[float], retry_after: str, attempts: int, delays: list[float]
+) -> None:
+    client = _SequenceClient([_Resp(429, None, headers={"Retry-After": retry_after})] * 3)
+
+    with pytest.raises(OmnigentError, match="GET /v1/sessions returned 429"):
+        await _codex_native_launch_config(session_id="conv_1", server_client=client)
+
+    assert client.calls == attempts
+    assert retry_sleeps == delays

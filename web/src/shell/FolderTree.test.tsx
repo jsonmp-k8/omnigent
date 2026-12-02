@@ -174,6 +174,55 @@ describe("FolderTree file size / download alignment", () => {
     expect(screen.queryByText("2.0 KB")).not.toBeInTheDocument();
   });
 
+  it("shows a changed file's metadata in the hover tooltip", () => {
+    renderTree({
+      files: [file("readme.md", 2048, 1_700_000_000)],
+      changedFiles: [
+        {
+          path: "readme.md",
+          name: "readme.md",
+          status: "modified",
+          bytes: 2048,
+          modified_at: 1_700_000_000,
+          lines_added: 3,
+          lines_removed: 1,
+        },
+      ],
+    });
+
+    fireEvent.mouseMove(screen.getByText("readme.md"), { clientX: 10, clientY: 10 });
+
+    expect(screen.getByText("Modified · +3 −1 · 2.0 KB")).toBeInTheDocument();
+    expect(screen.getByText(/^Edited /)).toBeInTheDocument();
+  });
+
+  it("shows a deleted file's tooltip without letting it open", () => {
+    const onFileSelect = vi.fn();
+    renderTree({
+      files: [],
+      onFileSelect,
+      changedFiles: [
+        {
+          path: "gone.md",
+          name: "gone.md",
+          status: "deleted",
+          bytes: null,
+          modified_at: null,
+          lines_added: 0,
+          lines_removed: 4,
+        },
+      ],
+    });
+
+    const name = screen.getByText("gone.md");
+    fireEvent.mouseMove(name, { clientX: 10, clientY: 10 });
+    expect(screen.getByText("Deleted · +0 −4")).toBeInTheDocument();
+
+    fireEvent.click(name);
+    expect(onFileSelect).not.toHaveBeenCalled();
+    expect(name.closest("button")).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("overlays the download button on the file size so both share one slot", () => {
     // The size label and the hover download button must occupy the same
     // relative container: the size reserves the width and the button overlays

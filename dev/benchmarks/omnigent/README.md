@@ -10,6 +10,11 @@ Two families: **HTTP/API journeys** (server + DB, no runner/LLM — fast and
 low-noise) and **full-turn journeys** (a real agent turn through the runner +
 a zero-latency mock LLM). See *Journeys* below.
 
+The companion [OSS UI benchmark](../ui/README.md) drives the production SPA in
+Chromium against the same isolated server lifecycle. It measures populated
+session opening, composer key-to-frame latency, and per-keystroke style/layout
+work, with a same-runner base-versus-PR gate and nightly JSON artifacts.
+
 By default the server boots a fresh, empty SQLite DB, which gives best-case
 numbers that don't move with load. For meaningful results, point it at a
 **pre-seeded corpus** (`seed.py`) and, ideally, at **Postgres** — production
@@ -48,6 +53,23 @@ latency run), `--requests N` / `--concurrency N` (throughput), `--runs N`,
 see *Network* below).
 
 ## Journeys
+
+### Runner-local shell latency
+
+On Linux with the isolated Bubblewrap request launcher, compare warmed
+file-tool environment reuse against disposable shell calls:
+
+```bash
+uv run --no-sync python -m dev.benchmarks.omnigent.shell_request \
+    --iterations 3 --output /tmp/omnigent-shell-latency.json
+```
+
+The sampler uses a temporary workspace and starts no server or provider calls.
+It reports individual timings and medians without a performance threshold.
+Helper reuse and retirement are covered separately by runner correctness tests.
+On macOS, add `--backend none` or `--backend darwin_seatbelt` to compare the
+standalone runner launcher with the previous full-helper startup path. Both
+modes include request cleanup and verify the command's output.
 
 ### HTTP/API (server + DB, runner-free)
 

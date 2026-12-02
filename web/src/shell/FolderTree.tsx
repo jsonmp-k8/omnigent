@@ -25,7 +25,8 @@ import {
 import { CopyPathButton } from "./CopyPathButton";
 import { FileDownloadButton } from "./FileDownloadButton";
 import { RevealBaseContext, useRevealMenu } from "./RevealInFileManager";
-import { FileRowTooltip } from "./FileRowTooltip";
+import { FileRowTooltipContent } from "./FileRowTooltipContent";
+import { useCursorTooltip } from "./useCursorTooltip";
 import { WorkspaceFileIcon } from "./WorkspaceFileIcon";
 
 // VS Code–style indentation: folder chevron and file icon share the same x
@@ -569,7 +570,7 @@ function FolderTreeInner({
     setExpandedPaths(new Set(initial));
   }, [cacheKey, treeFiles]);
 
-  // Map from file path → change status, for file-level badges in the tree.
+  // Map from file path → changed file, for file-level badges and tooltips.
   const changedFileMap = useMemo<Map<string, WorkspaceChangedFile>>(() => {
     return new Map(scopedChangedFiles.map((file) => [file.path, file]));
   }, [scopedChangedFiles]);
@@ -980,6 +981,16 @@ function FileRowItem({
       : fileStatus === "modified"
         ? "text-amber-500 dark:text-amber-400"
         : undefined;
+  const { handlers, tooltip } = useCursorTooltip(
+    <FileRowTooltipContent
+      path={path}
+      status={fileStatus}
+      linesAdded={linesAdded}
+      linesRemoved={linesRemoved}
+      modifiedAt={modifiedAt}
+      bytes={bytes}
+    />,
+  );
   const reveal = useRevealMenu(isDeleted ? null : path);
 
   return (
@@ -993,57 +1004,51 @@ function FileRowItem({
         style={{ paddingLeft: `${indentFor(depth)}px` }}
       >
         <IndentGuides depth={depth} />
-        <FileRowTooltip
-          path={path}
-          status={fileStatus}
-          linesAdded={linesAdded}
-          linesRemoved={linesRemoved}
-          modifiedAt={modifiedAt}
-          bytes={bytes}
+        {/* aria-disabled, not disabled: a disabled button swallows the hover
+            that opens a deleted file's metadata tooltip. */}
+        <button
+          type="button"
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-2 text-left",
+            isDeleted ? "cursor-default" : "cursor-pointer",
+          )}
+          onClick={() => !isDeleted && onFileSelect(path)}
+          aria-disabled={isDeleted}
         >
-          <button
-            type="button"
+          <WorkspaceFileIcon path={path} />
+          <span
             className={cn(
-              "flex min-w-0 flex-1 items-center gap-2 text-left",
-              isDeleted ? "cursor-default" : "cursor-pointer",
+              "min-w-0 flex-1 truncate text-ui",
+              labelIsPath && "[direction:rtl]",
+              isDeleted && "line-through",
+              fileColorClass,
             )}
-            onClick={() => !isDeleted && onFileSelect(path)}
-            aria-disabled={isDeleted}
+            {...handlers}
           >
-            <WorkspaceFileIcon path={path} />
+            {labelIsPath ? <bdi>{displayLabel}</bdi> : displayLabel}
+          </span>
+          {fileStatus && (
+            // Centred in the shared status column so the A/M/D badge lands in
+            // the same x as a directory row's dirty dot.
             <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-ui",
-                labelIsPath && "[direction:rtl]",
-                isDeleted && "line-through",
-                fileColorClass,
-              )}
+              className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}
             >
-              {labelIsPath ? <bdi>{displayLabel}</bdi> : displayLabel}
-            </span>
-            {fileStatus && (
-              // Centred in the shared status column so the A/M/D badge lands in
-              // the same x as a directory row's dirty dot.
               <span
-                className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}
+                className={cn(
+                  "rounded px-1 py-0.5 font-mono text-[10px]",
+                  isDeleted
+                    ? "bg-destructive/10 text-destructive"
+                    : fileStatus === "created"
+                      ? "bg-green-500/10 text-green-600 dark:text-green-400"
+                      : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+                )}
+                title={gitStatusLabel(fileStatus)}
               >
-                <span
-                  className={cn(
-                    "rounded px-1 py-0.5 font-mono text-[10px]",
-                    isDeleted
-                      ? "bg-destructive/10 text-destructive"
-                      : fileStatus === "created"
-                        ? "bg-green-500/10 text-green-600 dark:text-green-400"
-                        : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
-                  )}
-                  title={gitStatusLabel(fileStatus)}
-                >
-                  {gitStatusLetter(fileStatus)}
-                </span>
+                {gitStatusLetter(fileStatus)}
               </span>
-            )}
-          </button>
-        </FileRowTooltip>
+            </span>
+          )}
+        </button>
         {/* One trailing column, always rendered so every row (directories
             included) shares it: metadata at rest, the copy/download pair on
             hover. */}
@@ -1070,6 +1075,7 @@ function FileRowItem({
         </span>
         {reveal.menu}
       </div>
+      {tooltip}
     </li>
   );
 }
